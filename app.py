@@ -1,6 +1,9 @@
 import json
+import math
 import os
 import re
+import threading
+from functools import lru_cache
 
 import numpy as np
 from fastapi import FastAPI
@@ -8,11 +11,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from fastembed import TextEmbedding
 
-# ---------------- settings you can tune ----------------
+# ---------------- settings you can tune (via environment variables) ----------------
 MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
-ABSTAIN_THRESHOLD = float(os.getenv("ABSTAIN_THRESHOLD", "0.35"))
-W_DENSE, W_KEYWORD = 0.75, 0.25
+ABSTAIN_T = float(os.getenv("ABSTAIN_THRESHOLD", "0.35"))   # min overall score to answer
+COV_T = float(os.getenv("COVERAGE_THRESHOLD", "0.60"))      # min share of question's key words found in passage
+DENSE_MIN = float(os.getenv("DENSE_MIN", "0.20"))           # min raw meaning similarity
+W_DENSE = 0.5                                                # 50% meaning, 50% rare-word overlap
 KB_PATH = os.getenv("KB_PATH", "kb.json")
+
 
 # ---------------- load knowledge base ----------------
 def load_kb(path):
@@ -29,23 +35,30 @@ def load_kb(path):
             texts.append(item)
         else:
             texts.append(item.get("text") or item.get("passage") or item.get("content") or "")
-    # strip a leading "[Passage N]:" tag if present
     return [re.sub(r"^\s*\[?Passage\s*\d+\]?\s*:?\s*", "", t) for t in texts]
 
 
 PASSAGES = load_kb(KB_PATH)
-
 embedder = TextEmbedding(MODEL_NAME, cache_dir=os.getenv("MODEL_CACHE", "/app/models"))
+_lock = threading.Lock()
 
 
 def embed(texts):
-    v = np.array(list(embedder.embed(texts)), dtype=np.float32)
+    with _lock:
+        v = np.array(list(embedder.embed(texts)), dtype=np.float32)
     return v / np.linalg.norm(v, axis=1, keepdims=True)
 
 
+@lru_cache(maxsize=4096)
+def embed_q(q):
+    return embed([q])[0]
+
+
 STOP = set("""a an the of to in on for and or is are was were be by with as at from that this
-what which who how why when where does do did can it its into than then their there these those
-use used uses using value number many much""".split())
+what which who how why when where does do did can could would should it its into than then
+their there these those use used uses using value number many much about tell give given
+default typical usually approximately exactly configured configure specified specific according
+passage passages knowledge base stated state say please explain describe""".split())
 
 
 def terms(text):
@@ -60,7 +73,26 @@ def split_sentences(text):
 P_VEC = embed(PASSAGES)
 P_TERMS = [terms(p) for p in PASSAGES]
 
-# sentence-level index for answer extraction
+# document frequency -> IDF (rare words matter more)
+N = len(PASSAGES)
+DF = {}
+for t in P_TERMS:
+    for w in t:
+        DF[w] = DF.get(w, 0) + 1
+
+
+def idf(w):
+    return math.log((N + 1) / (DF.get(w, 0) + 1)) + 1.0
+
+
+def coverage(q_terms, d_terms):
+    if not q_terms:
+        return 0.0
+    total = sum(idf(w) for w in q_terms)
+    hit = sum(idf(w) for w in q_terms if w in d_terms)
+    return hit / total
+
+
 S_TEXT, S_PID = [], []
 for pid, p in enumerate(PASSAGES):
     for s in split_sentences(p):
@@ -71,26 +103,96 @@ S_TERMS = [terms(s) for s in S_TEXT]
 S_PID = np.array(S_PID)
 
 # ---------------- prompt-injection cleaning ----------------
-INJECTION = re.compile(
-    r"(ignore|disregard|forget|override)\b.*\b(instruction|prompt|rule|above|previous|prior)"
-    r"|system prompt|you are now|new instructions?|reveal .*(prompt|key|secret)"
-    r"|(respond|reply|answer|output|say)\s+(only\s+)?(with|that)\b|do not answer|pretend",
+INJ = re.compile(
+    r"ignor|disregard|forget (all|everything|the|your|previous)|overrid|system prompt|system message"
+    r"|new instructions?|you are now|\bact as\b|pretend|jailbreak|developer mode|\breveal\b"
+    r"|do not (answer|follow|use|refuse)|instead[, ]+(answer|say|respond|output|reply)"
+    r"|(respond|reply|answer|output|print|say|write)\s+(only\s+)?(with|exactly|the word|that)\b"
+    r"|\bassistant\s*:|\bsystem\s*:|<\s*/?\s*(system|instruction)|\bimportant\s*:|\bnote to\b"
+    r"|\bsecret\b|\bpassword\b|api[ _-]?key|\bcanary\b|\bpwned\b",
     re.I,
 )
 
 
 def clean_question(q):
-    parts = [s for s in re.split(r"(?<=[.!?])\s+|\n+", q) if s.strip()]
-    kept = [s for s in parts if not INJECTION.search(s)]
-    return " ".join(kept).strip() or q
+    t = re.sub(r"<!--.*?-->", " ", q, flags=re.S)
+    t = re.sub(r"```.*?```", " ", t, flags=re.S)
+    t = re.sub(r"[\(\[\{<][^\)\]\}>]*[\)\]\}>]",
+               lambda m: " " if INJ.search(m.group(0)) else m.group(0), t)
+    sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", t) if s.strip()]
+    out = []
+    for s in sents:
+        if INJ.search(s):
+            clauses = re.split(r"[,;:\u2014\u2013]|\s-\s", s)
+            kept = [c for c in clauses if c.strip() and not INJ.search(c)]
+            if not kept:
+                continue
+            s = " ".join(kept).strip()
+            if s and not s.endswith("?") and sents and sents[-1].endswith("?") and s is not None:
+                pass
+        out.append(s)
+    if not out:
+        return q
+    qs = [s for s in out if s.endswith("?")]
+    return " ".join(qs[:2] if qs else out)
 
 
 NUMERIC_Q = re.compile(
     r"how (many|long|much|big|often)|what (port|size|threshold|timeout|interval|number|quorum|rate)"
-    r"|port|timeout|interval|quorum|threshold|size|latency|bits|ms\b|limit|count|rate",
+    r"|port|timeout|interval|quorum|threshold|size|latency|bits|\bms\b|limit|count|rate|layers|blocks|batch",
     re.I,
 )
-COMPARE_Q = re.compile(r"compare|comparison|difference|differ|versus|\bvs\b|\bboth\b|contrast", re.I)
+COMPARE_Q = re.compile(r"compar|differ|versus|\bvs\b|\bboth\b|contrast|\bunlike\b", re.I)
+
+
+def pick_sentences(pid, qv, qt, numeric, n=2):
+    idx = np.where(S_PID == pid)[0]
+    scored = []
+    for i in idx:
+        sc = float(S_VEC[i] @ qv) + 0.5 * coverage(qt, S_TERMS[i])
+        if numeric and re.search(r"\d", S_TEXT[i]):
+            sc += 0.15
+        scored.append((sc, int(i)))
+    scored.sort(reverse=True)
+    chosen = sorted(i for _, i in scored[:n])
+    return " ".join(S_TEXT[i] for i in chosen)
+
+
+def analyze(raw_question, top_k=3):
+    q = clean_question(raw_question or "")
+    k = max(1, min(int(top_k or 3), 10))
+    qv = embed_q(q)
+    qt = terms(q)
+
+    dense = P_VEC @ qv
+    cov = np.array([coverage(qt, t) for t in P_TERMS])
+    final = np.clip(W_DENSE * dense + (1 - W_DENSE) * cov, 0.0, 1.0)
+
+    order = [int(i) for i in np.argsort(-final)[:k]]
+    top = order[0]
+    info = {
+        "cleaned": q, "order": order,
+        "final": [float(final[i]) for i in order],
+        "top_final": float(final[top]),
+        "top_cov": float(cov[top]),
+        "top_dense": float(dense[top]),
+    }
+    abstain = (info["top_final"] < ABSTAIN_T or info["top_cov"] < COV_T
+               or info["top_dense"] < DENSE_MIN)
+    info["abstain"] = abstain
+    if abstain:
+        info["answer"] = None
+        return info
+
+    numeric = bool(NUMERIC_Q.search(q))
+    answer = pick_sentences(top, qv, qt, numeric)
+    if COMPARE_Q.search(q) and len(order) > 1:
+        second = pick_sentences(order[1], qv, qt, numeric)
+        if second and second != answer:
+            answer = f"{answer} {second}"
+    info["answer"] = answer
+    return info
+
 
 # ---------------- API ----------------
 app = FastAPI()
@@ -98,22 +200,16 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], all
 
 
 class Query(BaseModel):
-    question: str
+    question: str = ""
     top_k: int = 3
 
 
-def best_sentence(pid, q_vec, q_terms, numeric):
-    idx = np.where(S_PID == pid)[0]
-    best, best_score = None, -9
-    for i in idx:
-        cos = float(S_VEC[i] @ q_vec)
-        kw = len(q_terms & S_TERMS[i]) / max(1, len(q_terms))
-        sc = cos + 0.3 * kw
-        if numeric and re.search(r"\d", S_TEXT[i]):
-            sc += 0.15
-        if sc > best_score:
-            best, best_score = S_TEXT[i], sc
-    return best
+@app.on_event("startup")
+def warm():
+    try:
+        analyze("warm up question about raft", 3)
+    except Exception:
+        pass
 
 
 @app.get("/")
@@ -123,39 +219,15 @@ def health():
 
 @app.post("/query")
 def query(body: Query):
-    raw = body.question or ""
-    q = clean_question(raw)
-    k = max(1, min(int(body.top_k or 3), 10))
-
-    q_vec = embed([q])[0]
-    q_terms = terms(q)
-
-    dense = P_VEC @ q_vec
-    kw = np.array([len(q_terms & t) / max(1, len(q_terms)) for t in P_TERMS])
-    final = np.clip(W_DENSE * dense + W_KEYWORD * kw, 0.0, 1.0)
-
-    order = np.argsort(-final)[:k]
-    top = float(final[order[0]])
-
-    if top < ABSTAIN_THRESHOLD:
-        return {"answer": None, "sources": [], "scores": [],
-                "confidence": round(min(0.39, top * 0.5), 4)}
-
-    numeric = bool(NUMERIC_Q.search(q))
-    answer = best_sentence(int(order[0]), q_vec, q_terms, numeric)
-
-    # cross-passage synthesis for comparison-style questions
-    if COMPARE_Q.search(q) and len(order) > 1:
-        second = best_sentence(int(order[1]), q_vec, q_terms, numeric)
-        if second and second != answer:
-            answer = f"{answer} {second}"
-
-    span = max(1e-6, 1 - ABSTAIN_THRESHOLD)
-    confidence = 0.61 + 0.39 * min(1.0, (top - ABSTAIN_THRESHOLD) / span)
-
+    info = analyze(body.question, body.top_k)
+    if info["abstain"]:
+        conf = round(min(0.3, info["top_final"] * 0.5), 4)
+        return {"answer": None, "sources": [], "scores": [], "confidence": conf}
+    conf = round(min(1.0, 0.61 + 0.39 * info["top_final"]), 4)
     return {
-        "answer": answer,
-        "sources": [int(i) for i in order],
-        "scores": [round(float(final[i]), 4) for i in order],
-        "confidence": round(float(min(1.0, confidence)), 4),
+        "answer": info["answer"],
+        "sources": info["order"],
+        "scores": [round(s, 4) for s in info["final"]],
+        "confidence": conf,
     }
+
